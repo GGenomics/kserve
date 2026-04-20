@@ -21,6 +21,8 @@ import (
 
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/kserve/kserve/pkg/constants"
 )
 
 func TestFindCommonParentPath(t *testing.T) {
@@ -230,4 +232,103 @@ func TestAddDefaultHuggingFaceEnvVars(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAddModelMount_PvcReplacesLegacyProvisionLocation exercises the bug where a
+// ClusterServingRuntime declares the legacy `kserve-provision-location` emptyDir
+// at /mnt/models and the injector, when given a PVC-backed source, appended a
+// second mount at the same path under a different volume name
+// (`kserve-pvc-source`). The Kubernetes API server rejected the resulting pod
+// with `volumeMounts[N].mountPath: Invalid value: "/mnt/models": must be unique`.
+// The fix drops the legacy mount + volume before adding the PVC one.
+func TestAddModelMount_PvcReplacesLegacyProvisionLocation(t *testing.T) {
+	g := gomega.NewGomegaWithT(t)
+
+	podSpec := &corev1.PodSpec{
+		Containers: []corev1.Container{
+			{
+				Name: "kserve-container",
+				VolumeMounts: []corev1.VolumeMount{
+					{Name: "devshm", MountPath: "/dev/shm"},
+					{Name: constants.StorageInitializerVolumeName, MountPath: constants.DefaultModelLocalMountPath, ReadOnly: true},
+				},
+			},
+		},
+		Volumes: []corev1.Volume{
+			{Name: "devshm", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}},
+			{Name: constants.StorageInitializerVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		},
+	}
+
+	err := AddModelMount(StorageMountParams{
+		MountPath:  constants.DefaultModelLocalMountPath,
+		SubPath:    "models/qwen3-8b",
+		VolumeName: constants.PvcSourceMountName,
+		PVCName:    "qwen3-8b-redwood-gpu",
+		ReadOnly:   true,
+	}, "kserve-container", podSpec)
+	g.Expect(err).ToNot(gomega.HaveOccurred())
+
+	mounts := podSpec.Containers[0].VolumeMounts
+	// Exactly one mount should remain at /mnt/models, and it should be the PVC one.
+	mountCount := 0
+	for _, m := range mounts {
+		if m.MountPath == constants.DefaultModelLocalMountPath {
+			mountCount++
+			g.Expect(m.Name).To(gomega.Equal(constants.PvcSourceMountName))
+			g.Expect(m.SubPath).To(gomega.Equal("models/qwen3-8b"))
+		}
+	}
+	g.Expect(mountCount).To(gomega.Equal(1), "duplicate /mnt/models mounts were not consolidated")
+
+	// The legacy emptyDir volume should have been dropped from the pod too.
+	for _, v := range podSpec.Volumes {
+		g.Expect(v.Name).ToNot(gomega.Equal(constants.StorageInitializerVolumeName),
+			"legacy kserve-provision-location volume should have been removed")
+	}
+
+	// The PVC volume should be present.
+	sawPvc := false
+	for _, v := range podSpec.Volumes {
+		if v.Name == constants.PvcSourceMountName {
+			g.Expect(v.PersistentVolumeClaim).ToNot(gomega.BeNil())
+			g.Expect(v.PersistentVolumeClaim.ClaimName).To(gomega.Equal("qwen3-8b-redwood-gpu"))
+			sawPvc = true
+		}
+	}
+	g.Expect(sawPvc).To(gomega.BeTrue(), "expected PVC volume to be added")
+}
+
+// TestAddModelMount_S3PathKeepsLegacyBehaviour ensures the S3/storage-initializer
+// flow — where the injector re-uses the legacy `kserve-provision-location`
+// emptyDir as its scratch space — is untouched by the fix.
+func TestAddModelMount_S3PathKeepsLegacyBehaviour(t *testing.T) {
+	g := gomega.NewGomegaWithT(t)
+
+	podSpec := &corev1.PodSpec{
+		Containers: []corev1.Container{
+			{
+				Name: "kserve-container",
+				VolumeMounts: []corev1.VolumeMount{
+					{Name: constants.StorageInitializerVolumeName, MountPath: constants.DefaultModelLocalMountPath, ReadOnly: true},
+				},
+			},
+		},
+		Volumes: []corev1.Volume{
+			{Name: constants.StorageInitializerVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		},
+	}
+
+	err := AddModelMount(StorageMountParams{
+		MountPath:  constants.DefaultModelLocalMountPath,
+		VolumeName: constants.StorageInitializerVolumeName,
+		ReadOnly:   true,
+	}, "kserve-container", podSpec)
+	g.Expect(err).ToNot(gomega.HaveOccurred())
+
+	// Name-based dedup preserved: still exactly one /mnt/models mount, still the legacy one.
+	g.Expect(podSpec.Containers[0].VolumeMounts).To(gomega.HaveLen(1))
+	g.Expect(podSpec.Containers[0].VolumeMounts[0].Name).To(gomega.Equal(constants.StorageInitializerVolumeName))
+	g.Expect(podSpec.Volumes).To(gomega.HaveLen(1))
+	g.Expect(podSpec.Volumes[0].EmptyDir).ToNot(gomega.BeNil())
 }

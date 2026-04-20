@@ -118,6 +118,20 @@ func AddModelMount(storageMountParams StorageMountParams, containerName string, 
 		}
 	}
 
+	// If the runtime template already declares the legacy storage-initializer
+	// emptyDir at the target mount path (e.g. a ClusterServingRuntime carrying
+	// kserve-provision-location -> /mnt/models for the pre-PVC storage-initializer
+	// flow), drop it before mounting the real source. Without this, the webhook
+	// would append a second mount at the same MountPath under a different volume
+	// name and the API server rejects the pod with
+	// `volumeMounts[N].mountPath: Invalid value: "/mnt/models": must be unique`.
+	//
+	// Only fires when we're mounting a different volume than the legacy one at
+	// the same path — normal emptyDir-only flows keep their original behaviour.
+	if storageMountParams.VolumeName != constants.StorageInitializerVolumeName {
+		removeLegacyProvisionMount(podSpec, containerName, storageMountParams.MountPath)
+	}
+
 	mountAdded := false
 
 	// Check regular containers first
@@ -159,6 +173,71 @@ func AddModelMount(storageMountParams StorageMountParams, containerName string, 
 	}
 
 	return nil
+}
+
+// removeLegacyProvisionMount strips the legacy `kserve-provision-location` emptyDir
+// mount at mountPath from the named container (and from pod.Volumes if no container
+// still references that volume). Used when a PVC-backed source is replacing the
+// legacy storage-initializer flow on a runtime that still carries the emptyDir
+// declaration in its ClusterServingRuntime template.
+func removeLegacyProvisionMount(podSpec *corev1.PodSpec, containerName, mountPath string) {
+	containers := make([]*corev1.Container, 0, 2)
+	for i := range podSpec.Containers {
+		if podSpec.Containers[i].Name == containerName {
+			containers = append(containers, &podSpec.Containers[i])
+		}
+	}
+	for i := range podSpec.InitContainers {
+		if podSpec.InitContainers[i].Name == containerName {
+			containers = append(containers, &podSpec.InitContainers[i])
+		}
+	}
+
+	removed := false
+	for _, c := range containers {
+		filtered := c.VolumeMounts[:0]
+		for _, vm := range c.VolumeMounts {
+			if vm.MountPath == mountPath && vm.Name == constants.StorageInitializerVolumeName {
+				removed = true
+				continue
+			}
+			filtered = append(filtered, vm)
+		}
+		c.VolumeMounts = filtered
+	}
+
+	if !removed {
+		return
+	}
+
+	// Keep the pod-level volume if any other container still uses it.
+	stillUsed := false
+	check := func(c *corev1.Container) {
+		for _, vm := range c.VolumeMounts {
+			if vm.Name == constants.StorageInitializerVolumeName {
+				stillUsed = true
+				return
+			}
+		}
+	}
+	for i := range podSpec.Containers {
+		check(&podSpec.Containers[i])
+	}
+	for i := range podSpec.InitContainers {
+		check(&podSpec.InitContainers[i])
+	}
+	if stillUsed {
+		return
+	}
+
+	filteredVols := podSpec.Volumes[:0]
+	for _, v := range podSpec.Volumes {
+		if v.Name == constants.StorageInitializerVolumeName && v.EmptyDir != nil {
+			continue
+		}
+		filteredVols = append(filteredVols, v)
+	}
+	podSpec.Volumes = filteredVols
 }
 
 // AddEmptyDirVolumeIfNotPresent adds an emptyDir volume only if not present in the
